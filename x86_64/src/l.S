@@ -208,7 +208,7 @@ start:
 	// Jump to the code that initialized ccNUMA node 0 and the
 	// cpu0 Mach, returning to warp64, which removes the
 	// identity map, sets the SP to the scheduler stack, and
-	// jumps into `main` in Rust.
+	// jumps into `main9` in Rust.
 	leaq	KMACH, %rdi
 	leaq	KLOSTK, %rsp
 	movabsq	$warp64, %rax
@@ -229,14 +229,14 @@ warp64:
 	movq	%rax, %cr3			// Also flushes TLB.
 
 	// A pointer to the Mach is already in %rdi, and is the
-	// first argument to `main`.  We also pass the multiboot info
+	// first argument to `main9`.  We also pass the multiboot info
 	// pointer.
 	movq	%rbp, %rsi
 
-	// Push a dummy stack frame and jump to `main`.
+	// Push a dummy stack frame and jump to `main9`.
 	pushq	$0
 	xorl	%ebp, %ebp
-	leaq	main(%rip), %rax
+	leaq	main9(%rip), %rax
 	pushq	%rax
 	pushq	$2				// clear flags
 	popfq

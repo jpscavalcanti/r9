@@ -1,6 +1,6 @@
 use crate::cpu;
 use crate::dat;
-use crate::dat::{UREG_CS_OFFSET, UREG_TRAPNO_OFFSET, Ureg};
+use crate::dat::{TRAPFRAME_CS_OFFSET, TRAPFRAME_TRAPNO_OFFSET, TrapFrame};
 
 use core::arch::naked_asm;
 
@@ -271,7 +271,7 @@ unsafe extern "C" fn intrregular() {
         options(att_syntax));
 }
 
-/// intrcommon builds up a Ureg structure at the top of the
+/// intrcommon builds up a TrapFrame structure at the top of the
 /// current proc's kernel stack and invokes the main trap
 /// entry point.
 ///
@@ -331,7 +331,7 @@ unsafe extern "C" fn intrcommon() {
         // into the save area.
         //
         // The vector number is an argument to the trap
-        // function, along with the address of the Ureg
+        // function, along with the address of the TrapFrame
         // we have built at the top of the stack.
         shrw $3, {TRAPNO_OFFSET}(%rsp);
         movzbl {TRAPNO_OFFSET}(%rsp), %edi;
@@ -374,8 +374,8 @@ unsafe extern "C" fn intrcommon() {
         iretq
         "#,
         SWAPPED = const SWAPPED,
-        SWAPPED_CS_OFFSET = const SWAPPED_CS_OFFSET + UREG_CS_OFFSET,
-        TRAPNO_OFFSET = const UREG_TRAPNO_OFFSET,
+        SWAPPED_CS_OFFSET = const SWAPPED_CS_OFFSET + TRAPFRAME_CS_OFFSET,
+        TRAPNO_OFFSET = const TRAPFRAME_TRAPNO_OFFSET,
         trap = sym trap,
         options(att_syntax))
 }
@@ -410,7 +410,7 @@ pub fn splx(x: IntrStatus) -> IntrStatus {
     }
 }
 
-extern "C" fn trap(vector: u8, trap_frame: &mut Ureg) -> u32 {
+extern "C" fn trap(vector: u8, trap_frame: &mut TrapFrame) -> u32 {
     crate::println!("trap {vector:?}", vector = crate::dat::Trap::from(vector));
     match vector {
         2 => {}

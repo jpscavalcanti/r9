@@ -7,8 +7,8 @@ pub const KCPUZERO: usize = 0xffff_ff00_0000_0000;
 pub const KMACH: usize = KCPUZERO + 0x0010_0000;
 pub const KMACHTSS: usize = KMACH + core::mem::offset_of!(Mach, tss);
 
-pub const UREG_TRAPNO_OFFSET: usize = 19 * core::mem::size_of::<u64>();
-pub const UREG_CS_OFFSET: usize = 22 * core::mem::size_of::<u64>();
+pub const TRAPFRAME_TRAPNO_OFFSET: usize = 19 * core::mem::size_of::<u64>();
+pub const TRAPFRAME_CS_OFFSET: usize = 22 * core::mem::size_of::<u64>();
 
 /// A Host Physical Address (HPA).
 ///
@@ -35,7 +35,7 @@ impl HPA {
 /// known to assembly language.  Caveat emptor.
 #[derive(Clone, Debug)]
 #[repr(C)]
-pub struct Ureg {
+pub struct TrapFrame {
     // Pushed by software.
     ax: u64,
     bx: u64,

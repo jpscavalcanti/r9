@@ -18,7 +18,7 @@
 //! expected address range, but memory is still addressible at
 //! physical addresses via the identity mapping, and we can
 //! call this code to construct the address space for node 0 and
-//! Mach 0 and remap the kernel, before we jump into `main`.
+//! Mach 0 and remap the kernel, before we jump into `main9`.
 //!
 //! The argument is a raw pointer to an array of "low memory"
 //! page frames, which we understand cover the second megabyte

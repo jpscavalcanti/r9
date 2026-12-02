@@ -11,13 +11,13 @@ mod cpu;
 mod dat;
 mod node0;
 mod pio;
-mod proc;
+mod swtch;
 mod syscall;
 mod trap;
 mod uart16550;
 mod vsvm;
 
-use proc::{Label, swtch};
+use swtch::{Label, swtch};
 
 #[cfg(not(test))]
 core::arch::global_asm!(include_str!("l.S"), options(att_syntax));
@@ -38,7 +38,7 @@ fn jumpback() {
 }
 
 #[cfg_attr(not(test), unsafe(no_mangle))]
-pub extern "C" fn main(mach: &mut dat::Mach, _mbdata: u64) {
+pub extern "C" fn main9(mach: &mut dat::Mach, _mbdata: u64) {
     unsafe {
         vsvm::init(mach);
     }

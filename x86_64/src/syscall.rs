@@ -17,7 +17,7 @@ pub(crate) fn init() {
     }
 }
 
-extern "C" fn dispatch(user: &mut dat::Ureg, sysno: u32) -> i64 {
+extern "C" fn syscall(user: &mut dat::TrapFrame, sysno: u32) -> i64 {
     crate::println!("Got a system call ({sysno}): {user:#x?}");
     0
 }
@@ -48,10 +48,10 @@ unsafe extern "C" fn entry() {
         movq	%rsp, %gs:8
         movq	%gs:24, %rsp
 
-        // We construct a Ureg on the stack, but many of the
+        // We construct a TrapFrame on the stack, but many of the
         // fields therein are not used by the system call machinery.
         // We push dummy values for them anyway.
-        subq    $(26*8), %rsp       // mem::size_of::<dat::Ureg>()
+        subq    $(26*8), %rsp       // mem::size_of::<dat::TrapFrame>()
 
         movq    %rax, 0*8(%rsp)     // ureg.ax  (syscall number)
         movq    %rbx, 1*8(%rsp)     // ureg.bx
@@ -105,7 +105,7 @@ unsafe extern "C" fn entry() {
         movq    %gs:8, %rbp         // user sp
 
         // System call number is 4th argument to `syscall` function.
-        movq    %rsp, %rdi          // *mut Ureg is first argument
+        movq    %rsp, %rdi          // *mut TrapFrame is first argument
         movq    %rax, %rsi          // system call num is second arg
 
         // Call the handler in Rust.
@@ -116,7 +116,7 @@ unsafe extern "C" fn entry() {
         addq    $8, %rsp
         ret
         "#,
-        syscall = sym dispatch,
+        syscall = sym syscall,
         syscallret = sym ret,
         options(att_syntax)
     );
@@ -161,7 +161,7 @@ pub unsafe extern "C" fn ret() {
         // %gs is specially restored by `swapgs`, below.
 
         // Restore user stack pointer.  Note that this
-        // implicitly deallocates the Ureg; on the next
+        // implicitly deallocates the TrapFrame; on the next
         // entry to the kernel, we will reset the stack
         // pointer to the top of the kstack anyway.  This
         // implies that the kernel stack for a proc is
