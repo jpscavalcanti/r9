@@ -143,7 +143,7 @@ impl PhysRange {
         Self { start, end }
     }
 
-    pub fn with_end(start: u64, end: u64) -> Self {
+    pub const fn with_end(start: u64, end: u64) -> Self {
         Self { start: PhysAddr(start), end: PhysAddr(end) }
     }
 

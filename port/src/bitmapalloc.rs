@@ -95,28 +95,19 @@ impl<const NUM_BITMAPS: usize, const BITMAP_SIZE_BYTES: usize>
         self.mark_range(range, false, true)
     }
 
-    /// Free unused pages in mem that aren't covered by the memory map.  Assumes
-    /// that custom_map is sorted and that available_mem can be used to set the
-    /// upper bound of the allocator.
-    pub fn free_unused_ranges(
+    /// Free each of `free`, in any order.  The highest end becomes the
+    /// allocator's end; everything above stays allocated.
+    pub fn free_ranges(
         &mut self,
-        available_mem: PhysRange,
-        used_ranges: impl Iterator<Item = PhysRange>,
+        free: impl Iterator<Item = PhysRange>,
     ) -> Result<(), PageAllocError> {
-        let mut next_start = available_mem.start;
-        for range in used_ranges {
-            if next_start < range.start {
-                self.mark_free(&PhysRange::new(next_start, range.start))?;
-            }
-            if next_start < range.end {
-                next_start = range.end;
-            }
-        }
-        if next_start < available_mem.end {
-            self.mark_free(&PhysRange::new(next_start, available_mem.end))?;
+        let mut end = PhysAddr::new(0);
+        for range in free {
+            self.mark_free(&range)?;
+            end = end.max(range.end);
         }
 
-        self.end = available_mem.end;
+        self.end = end;
 
         // Mark everything past the end point as allocated
         let end_range = PhysRange::new(self.end, PhysAddr::new(self.max_bytes() as u64));
@@ -423,6 +414,26 @@ mod tests {
         // A misaligned address is an error, not a panic
         assert_eq!(alloc.deallocate(PhysAddr::new(6)).unwrap_err(), PageAllocError::MisalignedAddr);
 
+        Ok(())
+    }
+
+    #[test]
+    fn bitmappagealloc_free_ranges() -> Result<(), PageAllocError> {
+        // 2 bitmaps, 2 bytes per bitmap, mapped to pages of 4 bytes
+        // 32 bits, 128 bytes physical memory
+        let mut alloc = BitmapPageAlloc::<2, 2>::new_all_allocated(4);
+
+        // Two ranges, out of order, with a hole.  The higher's end is the end.
+        alloc.free_ranges([PhysRange::with_end(64, 96), PhysRange::with_end(8, 16)].into_iter())?;
+        assert_eq!(alloc.bytes(), [0xf3, 0xff, 0x00, 0xff]);
+        assert_eq!(alloc.usage_bytes(), (96 - 40, 96));
+
+        assert_eq!(alloc.allocate()?, PhysAddr::new(8));
+        assert_eq!(alloc.allocate()?, PhysAddr::new(12));
+        assert_eq!(alloc.allocate()?, PhysAddr::new(64));
+
+        // Past the end can't be freed.
+        assert_eq!(alloc.deallocate(PhysAddr::new(96)).unwrap_err(), PageAllocError::OutOfBounds);
         Ok(())
     }
 
