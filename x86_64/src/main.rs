@@ -7,6 +7,7 @@
 #![forbid(unsafe_op_in_unsafe_fn)]
 
 mod allocator;
+mod apic;
 mod console;
 mod cpu;
 mod dat;
@@ -52,12 +53,15 @@ pub extern "C" fn main9(mach: &mut dat::Mach, mbinfo: u64) -> ! {
     println!("r9 from the Internet");
 
     init_memory(&multiboot::Info::new(mbinfo));
+    apic::init();
 
     // Unlike the Mach's stack, a kernel stack has a guard.
     on_kernel_stack(main9_rest);
 }
 
 extern "C" fn main9_rest() -> ! {
+    console::start();
+    println!("Type at the serial console: it's echoed.");
     loop {
         idle();
     }

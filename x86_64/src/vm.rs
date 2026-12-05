@@ -13,13 +13,15 @@
 //! - kernel stacks: entry 510 of KZERO's page directory.
 //! - devices: entry 511 of KZERO's page directory.
 
-use core::sync::atomic::{Ordering, compiler_fence};
-use port::mem::{PAGE_SIZE_4K, PhysAddr, PhysRange};
+use core::sync::atomic::{AtomicUsize, Ordering, compiler_fence};
+use port::mem::{PAGE_SIZE_4K, PhysAddr, PhysRange, VirtRange};
 
 /// Page table entry bits (SDM vol. 3A, 5.5).
 pub mod pte {
     pub const P: u64 = 1 << 0; // Present
     pub const RW: u64 = 1 << 1; // Writable
+    pub const PWT: u64 = 1 << 3; // Write-through
+    pub const PCD: u64 = 1 << 4; // Cache disable
     pub const PS: u64 = 1 << 7; // 2MiB page, in a page directory
     pub const NX: u64 = 1 << 63; // No-execute (l.S sets EFER.NXE)
     /// The address of a page or page table.
@@ -152,6 +154,26 @@ fn invalidate_va(va: usize) {
     }
     #[cfg(test)]
     let _ = va;
+}
+
+/// The device region's next free address.  Named as aarch64's.
+#[expect(non_upper_case_globals)]
+static next_free_device_page_va: AtomicUsize = AtomicUsize::new(DEVBASE);
+
+/// Map a device's `range` uncached, for good.  Panics if the region is full.
+pub fn map_device_register(range: PhysRange) -> VirtRange {
+    let pages = range.round(PAGE_SIZE_4K);
+    let base = next_free_device_page_va.fetch_add(pages.size(), Ordering::Relaxed);
+    assert!(base + pages.size() <= DEVBASE + REGION_SIZE, "vm: device region full mapping {range}");
+    for (i, pa) in pages.step_by_rounded(PAGE_SIZE_4K).enumerate() {
+        // SAFETY: just claimed, so unmapped.  PCD|PWT is uncached with the
+        // default PAT.
+        unsafe {
+            map_kernel_page(base + i * PAGE_SIZE_4K, pa, pte::RW | pte::NX | pte::PCD | pte::PWT)
+        };
+    }
+    let offset = (range.start.addr() - pages.start.addr()) as usize;
+    VirtRange::with_len(base + offset, range.size())
 }
 
 #[cfg(test)]

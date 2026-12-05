@@ -85,6 +85,13 @@ pub struct TrapFrame {
     ss: u64,
 }
 
+impl TrapFrame {
+    /// Whether the trap came from user mode, by the saved CS's RPL.
+    pub fn is_user(&self) -> bool {
+        self.cs & 0b11 == u64::from(u8::from(MachMode::User))
+    }
+}
+
 /// A structured representation of a trap, as derived
 /// from a trap number.
 #[derive(Clone, Copy, Debug)]

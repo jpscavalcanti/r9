@@ -1,14 +1,21 @@
+use crate::apic;
 use crate::cpu;
 use crate::dat;
-use crate::dat::{MAXMACH, TRAPFRAME_CS_OFFSET, TRAPFRAME_TRAPNO_OFFSET, TrapFrame, machno};
+use crate::dat::{MAXMACH, TRAPFRAME_CS_OFFSET, TRAPFRAME_TRAPNO_OFFSET, Trap, TrapFrame, machno};
 
+use alloc::format;
+use alloc::string::String;
 use core::arch::naked_asm;
 use core::sync::atomic::AtomicUsize;
+use port::iprintln;
+use port::mcslock::{Lock, LockNode};
 
 pub const DEBUG_TRAPNO: u8 = 1;
 pub const NMI_TRAPNO: u8 = 2;
 pub const BREAKPOINT_TRAPNO: u8 = 3;
 pub const DOUBLE_FAULT_TRAPNO: u8 = 8;
+const PAGE_FAULT_TRAPNO: u8 = 14;
+const MACHINE_CHECK_TRAPNO: u8 = 18;
 
 /// Set in the saved CS word when entry ran SWAPGS, so return runs it too.
 /// CS is pushed zero-extended, so the high bits are free.
@@ -437,12 +444,138 @@ static IRQ: port::irq::Ops = port::irq::Ops {
 /// Each CPU's interrupt nesting depth.
 static IRQDEPTH: [AtomicUsize; MAXMACH] = [const { AtomicUsize::new(0) }; MAXMACH];
 
-extern "C" fn trap(vector: u8, trap_frame: &mut TrapFrame) -> u32 {
-    crate::println!("trap {vector:?}", vector = crate::dat::Trap::from(vector));
-    match vector {
-        2 => {}
-        8 => unsafe { core::arch::asm!("hlt") },
-        _ => crate::println!("frame: {trap_frame:#x?}"),
+/// Interrupt handlers, by vector.  Taken with interrupts masked, just to copy
+/// one out.
+static HANDLERS: Lock<Handlers> = Lock::new("handlers", [None; 256]);
+
+type Handlers = [Option<fn()>; 256];
+
+/// Handle interrupts on `vector` with `f`, and unmask it, as Plan 9's
+/// intrenable.
+pub fn attach(vector: u8, f: fn()) {
+    assert!(vector >= apic::IRQBASE && vector != apic::SPURIOUS, "trap: {vector} isn't an IRQ");
+    {
+        let node = LockNode::new();
+        let mut handlers = HANDLERS.ilock(&node);
+        assert!(handlers[vector as usize].is_none(), "trap: vector {vector} already has a handler");
+        handlers[vector as usize] = Some(f);
     }
-    0
+    apic::enable(vector);
+}
+
+/// Handle trap `vector`, with interrupts masked.  `frame` stays a raw
+/// pointer, since what runs here may reach it too.
+extern "C" fn trap(vector: u8, frame: *mut TrapFrame) {
+    // SAFETY: intrcommon passes the frame it saved (here and below).
+    let from_user = unsafe { (*frame).is_user() };
+    match vector {
+        0..apic::IRQBASE => exception(vector, frame, from_user),
+        // Takes no EOI.
+        apic::SPURIOUS => {}
+        _ => irq(vector),
+    }
+    // TODO: preempt on the way back to user mode, as aarch64's trap does,
+    // once x86_64 implements ProcArch.
+}
+
+/// Run `vector`'s handler, as Plan 9's irq, then EOI.  Handlers run masked
+/// and mustn't allocate.  A vector without one is masked and reported.
+fn irq(vector: u8) {
+    port::irq::enter_interrupt();
+    let handler = {
+        let node = LockNode::new();
+        HANDLERS.ilock(&node)[vector as usize]
+    };
+    match handler {
+        Some(f) => f(),
+        None => {
+            apic::disable(vector);
+            iprintln!("trap: interrupt on vector {vector} has no handler: disabled");
+        }
+    }
+    port::irq::exit_interrupt();
+    apic::eoi();
+}
+
+/// An NMI is reported, and a machine check is fatal.  Any other exception
+/// ends the process in user mode, and is fatal in the kernel.  Nothing on
+/// the way to a panic allocates: the fault may be in the allocator.
+fn exception(vector: u8, frame: *mut TrapFrame, from_user: bool) {
+    // SAFETY: as in trap.
+    let frame = unsafe { &*frame };
+    match vector {
+        NMI_TRAPNO => {
+            iprintln!("trap: NMI at pc {:#x}", frame.pc);
+            return;
+        }
+        MACHINE_CHECK_TRAPNO => {}
+        // TODO: port::proc::pexit, once x86_64 implements ProcArch.
+        _ if from_user => {
+            panic!("{}: from user mode, with no processes", user_fault(vector, frame))
+        }
+        _ => {}
+    }
+    iprintln!("{frame:#x?}");
+    let what = name(vector);
+    let mode = if from_user { "user mode" } else { "the kernel" };
+    let (pc, ecode) = (frame.pc, frame.ecode);
+    if vector == PAGE_FAULT_TRAPNO {
+        panic!("trap: {what} in {mode}: pc={pc:#x} ecode={ecode:#x} va={:#x}", cpu::cr2());
+    }
+    panic!("trap: {what} in {mode}: pc={pc:#x} ecode={ecode:#x}");
+}
+
+/// The exit status for an exception, in Plan 9's words (pc/trap.c).  Error
+/// code bit 1 means a write (SDM vol. 3A, 6.15).
+fn user_fault(vector: u8, frame: &TrapFrame) -> String {
+    match vector {
+        PAGE_FAULT_TRAPNO => {
+            let rw = if frame.ecode & (1 << 1) != 0 { "write" } else { "read" };
+            format!("sys: trap: fault {rw} va={:#x}", cpu::cr2())
+        }
+        BREAKPOINT_TRAPNO => "sys: breakpoint".into(),
+        _ => format!("sys: trap: {} pc={:#x}", name(vector), frame.pc),
+    }
+}
+
+/// An exception's name, as Plan 9's excname.
+fn name(vector: u8) -> &'static str {
+    match Trap::from(vector) {
+        Trap::DE => "divide error",
+        Trap::DB => "debug exception",
+        Trap::NMI => "nonmaskable interrupt",
+        Trap::BP => "breakpoint",
+        Trap::OF => "overflow",
+        Trap::BR => "bounds check",
+        Trap::UD => "invalid opcode",
+        Trap::NM => "coprocessor not available",
+        Trap::DF => "double fault",
+        Trap::CoSegOvr => "coprocessor segment overrun",
+        Trap::TS => "invalid TSS",
+        Trap::NP => "segment not present",
+        Trap::SS => "stack exception",
+        Trap::GP => "general protection violation",
+        Trap::PF => "page fault",
+        Trap::MF => "coprocessor error",
+        Trap::AC => "alignment check",
+        Trap::MC => "machine check",
+        Trap::XM => "simd error",
+        Trap::VE => "virtualization exception",
+        Trap::CP => "control protection exception",
+        Trap::Res15 | Trap::Reserved(_) | Trap::Intr(_) => "reserved exception",
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn exceptions_have_plan9_names() {
+        assert_eq!(name(0), "divide error");
+        assert_eq!(name(13), "general protection violation");
+        assert_eq!(name(PAGE_FAULT_TRAPNO), "page fault");
+        assert_eq!(name(MACHINE_CHECK_TRAPNO), "machine check");
+        assert_eq!(name(30), "reserved exception");
+    }
 }

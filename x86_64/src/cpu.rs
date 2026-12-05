@@ -109,7 +109,7 @@ pub(crate) unsafe fn lidt(idt: &Idt) {
 ///
 /// # Safety
 /// The caller must ensure that the MSR is valid.
-pub unsafe fn _rdmsr(msr: u32) -> u64 {
+pub(crate) unsafe fn rdmsr(msr: u32) -> u64 {
     let lo: u32;
     let hi: u32;
     unsafe {
@@ -147,6 +147,16 @@ pub(crate) unsafe fn wrgsbase(value: u64) {
     unsafe {
         asm!("wrgsbase {}", in(reg) value, options(att_syntax));
     }
+}
+
+/// Reads CR2: the last page fault's address.
+pub(crate) fn cr2() -> u64 {
+    let cr2: u64;
+    // SAFETY: reading CR2 has no side effects.
+    unsafe {
+        asm!("movq %cr2, {}", out(reg) cr2, options(att_syntax, nostack, preserves_flags, nomem));
+    }
+    cr2
 }
 
 /// Stops this CPU for good.

@@ -1,17 +1,32 @@
-use port::console::{self, Uart};
+use crate::apic;
+use crate::uart16550::{COM1_IRQ, RX_FIFO, Uart16550};
+use port::console;
 
-struct Uart16550 {
-    port: u16,
-}
+/// COM1, the console.
+static COM1: Uart16550 = Uart16550::COM1;
 
-impl Uart for Uart16550 {
-    fn putb(&self, b: u8) {
-        crate::uart16550::putb(self.port, b);
-    }
-}
-
-static CONS: Uart16550 = Uart16550 { port: 0x3f8 };
-
+/// Set up COM1 as the console.
 pub fn init() {
-    console::set_uart(&CONS);
+    COM1.init();
+    console::set_uart(&COM1);
+}
+
+/// Take COM1's input interrupt.  Needs the APIC.
+pub fn start() {
+    crate::trap::attach(apic::isa_vector(COM1_IRQ), interrupt);
+    COM1.enable_receive_interrupt();
+}
+
+/// Drain COM1 into the console's input.  The IRQ is edge triggered, and the
+/// line drops once the FIFO empties, so a byte arriving meanwhile raises a
+/// new edge.
+fn interrupt() {
+    let mut buf = [0; RX_FIFO];
+    loop {
+        let n = COM1.drain(&mut buf);
+        if n == 0 {
+            break;
+        }
+        console::put_input(&buf[..n]);
+    }
 }
