@@ -6,6 +6,8 @@ use zerocopy::FromZeros;
 pub const KCPUZERO: usize = 0xffff_ff00_0000_0000;
 pub const KMACH: usize = KCPUZERO + 0x0010_0000;
 pub const KMACHTSS: usize = KMACH + core::mem::offset_of!(Mach, tss);
+/// GSBASE in the kernel: Mach::me's address.
+pub const KMACHGS: usize = KMACH + core::mem::offset_of!(Mach, me);
 
 pub const TRAPFRAME_TRAPNO_OFFSET: usize = 19 * core::mem::size_of::<u64>();
 pub const TRAPFRAME_CS_OFFSET: usize = 22 * core::mem::size_of::<u64>();

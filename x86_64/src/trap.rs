@@ -9,8 +9,13 @@ pub const NMI_TRAPNO: u8 = 2;
 pub const BREAKPOINT_TRAPNO: u8 = 3;
 pub const DOUBLE_FAULT_TRAPNO: u8 = 8;
 
-pub const SWAPPED: u8 = 0x80;
-pub const SWAPPED_CS_OFFSET: usize = 7;
+/// Set in the saved CS word when entry ran SWAPGS, so return runs it too.
+/// CS is pushed zero-extended, so the high bits are free.
+pub const SWAPPED: u8 = 63;
+
+/// The saved CS's offset from %rsp on entry to intrspecial and intrregular,
+/// past the stub's return address and the error code.
+const ENTRY_CS_OFFSET: usize = 3 * 8;
 
 type Thunk = unsafe extern "C" fn();
 
@@ -34,14 +39,18 @@ macro_rules! gen_stub {
     (err) => {
         r#".balign 8; callq {intrregular};"#
     };
+    (err spec) => {
+        r#".balign 8; callq {intrspecial};"#
+    };
 }
 
 macro_rules! gen_trap_stub {
+    // A double fault has an error word, and is special too.
+    (8) => {
+        gen_stub!(err spec)
+    };
     // These cases include hardware-generated error words
     // on the trap frame
-    (8) => {
-        gen_stub!(err)
-    };
     (10) => {
         gen_stub!(err)
     };
@@ -69,9 +78,6 @@ macro_rules! gen_trap_stub {
         gen_stub!(spec)
     };
     (3) => {
-        gen_stub!(spec)
-    };
-    (8) => {
         gen_stub!(spec)
     };
     // No hardware error
@@ -230,14 +236,14 @@ pub unsafe extern "C" fn intrspecial() {
         popq %rax;
         je 1f;
         swapgs;
-        orb ${SWAPPED}, {SWAPPED_CS_OFFSET}(%rsp)
+        btsq ${SWAPPED}, {ENTRY_CS_OFFSET}(%rsp)
         1:
         pushq ${intrcommon};
         retq;
         "#,
-        KMACH = const dat::KMACH,
+        KMACH = const dat::KMACHGS,
         SWAPPED = const SWAPPED,
-        SWAPPED_CS_OFFSET = const SWAPPED_CS_OFFSET + 16,
+        ENTRY_CS_OFFSET = const ENTRY_CS_OFFSET,
         intrcommon = sym intrcommon,
         options(att_syntax))
 }
@@ -256,17 +262,16 @@ unsafe extern "C" fn intrregular() {
     naked_asm!(r#"
         // Check if we need to execute `SWAPGS`.
         // Skip if we're already in kernel mode.
-        cmpw ${KTEXT_SEL}, {CS_OFFSET}(%rsp);
+        cmpw ${KTEXT_SEL}, {ENTRY_CS_OFFSET}(%rsp);
         je 1f;
         swapgs;
-        orb ${SWAPPED}, {SWAPPED_CS_OFFSET}(%rsp)
+        btsq ${SWAPPED}, {ENTRY_CS_OFFSET}(%rsp)
         1:
         jmp {intrcommon}
         "#,
         KTEXT_SEL = const 8,
         SWAPPED = const SWAPPED,
-        SWAPPED_CS_OFFSET = const SWAPPED_CS_OFFSET + 24,
-        CS_OFFSET = const 24,
+        ENTRY_CS_OFFSET = const ENTRY_CS_OFFSET,
         intrcommon = sym intrcommon,
         options(att_syntax));
 }
@@ -338,9 +343,9 @@ unsafe extern "C" fn intrcommon() {
         movq %rdi, {TRAPNO_OFFSET}(%rsp);
         movq %rsp, %rsi;
         callq {trap};
-        // If we're returning to kernel mode, don't swap %gs.
-        btr ${SWAPPED}, {SWAPPED_CS_OFFSET}(%rsp);
-        je 1f;
+        // Swap %gs back only if this entry swapped it.
+        btrq ${SWAPPED}, {TRAPFRAME_CS_OFFSET}(%rsp);
+        jnc 1f;
         swapgs;
         1:
         // Restore the general purpose registers.
@@ -374,7 +379,7 @@ unsafe extern "C" fn intrcommon() {
         iretq
         "#,
         SWAPPED = const SWAPPED,
-        SWAPPED_CS_OFFSET = const SWAPPED_CS_OFFSET + TRAPFRAME_CS_OFFSET,
+        TRAPFRAME_CS_OFFSET = const TRAPFRAME_CS_OFFSET,
         TRAPNO_OFFSET = const TRAPFRAME_TRAPNO_OFFSET,
         trap = sym trap,
         options(att_syntax))

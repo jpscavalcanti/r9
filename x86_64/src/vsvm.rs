@@ -6,7 +6,7 @@
 //! this goo.
 
 use crate::cpu::{self, MSR_KERNEL_GS_BASE};
-use crate::dat::{Mach, MachMode, Page, Stack};
+use crate::dat::{KMACHGS, Mach, MachMode, Page, Stack};
 use crate::trap;
 use crate::trap::BREAKPOINT_TRAPNO;
 use crate::trap::{DEBUG_TRAPNO, DOUBLE_FAULT_TRAPNO, NMI_TRAPNO};
@@ -383,9 +383,8 @@ impl Idt {
 pub unsafe fn init(mach: &mut Mach) {
     unsafe {
         mach.init();
-        let ptr = mach as *mut Mach;
-        let me = ptr.addr() + 0x002_0000;
-        cpu::wrgsbase(me as u64);
+        // mach.me's address: every CPU's Mach is at KMACH.
+        cpu::wrgsbase(KMACHGS as u64);
         cpu::wrmsr(MSR_KERNEL_GS_BASE, 0);
     }
 }
