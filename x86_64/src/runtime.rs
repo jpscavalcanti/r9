@@ -6,8 +6,10 @@ use alloc::alloc::Layout;
 use core::panic::PanicInfo;
 
 #[panic_handler]
-pub fn panic(_info: &PanicInfo) -> ! {
-    loop {}
+pub fn panic(info: &PanicInfo) -> ! {
+    crate::cpu::cli();
+    port::iprintln!("panic: {info}");
+    crate::cpu::halt()
 }
 
 #[alloc_error_handler]

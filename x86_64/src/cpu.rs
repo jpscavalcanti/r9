@@ -148,3 +148,12 @@ pub(crate) unsafe fn wrgsbase(value: u64) {
         asm!("wrgsbase {}", in(reg) value, options(att_syntax));
     }
 }
+
+/// Stops this CPU for good.
+#[cfg_attr(test, expect(dead_code))] // Only the panic handler uses it.
+pub(crate) fn halt() -> ! {
+    loop {
+        // SAFETY: only an NMI wakes it, and it halts again.
+        unsafe { asm!("cli; hlt", options(att_syntax, nostack)) };
+    }
+}
