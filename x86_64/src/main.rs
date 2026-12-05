@@ -1,5 +1,6 @@
 #![feature(alloc_error_handler)]
 #![feature(fn_align)]
+#![feature(sync_unsafe_cell)]
 #![cfg_attr(not(any(test)), no_std)]
 #![cfg_attr(not(test), no_main)]
 #![allow(clippy::upper_case_acronyms)]
@@ -9,60 +10,108 @@ mod allocator;
 mod console;
 mod cpu;
 mod dat;
+mod kmap;
+mod kstack;
+mod multiboot;
 mod node0;
 mod pio;
 mod swtch;
 mod syscall;
 mod trap;
 mod uart16550;
+mod vm;
 mod vsvm;
 
+extern crate alloc;
+
+use alloc::vec::Vec;
+use core::cell::SyncUnsafeCell;
+use port::mem::{PhysAddr, PhysRange};
+use port::println;
 use swtch::{Label, swtch};
 
 #[cfg(not(test))]
 core::arch::global_asm!(include_str!("l.S"), options(att_syntax));
 
-use port::println;
+/// The first 2MiB: BIOS data, the boot stack, the AP startup page, and CPU
+/// 0's Mach.
+const LOWMEM: PhysRange = PhysRange::with_end(0, 2 << 20);
 
-static mut THRSTACK: [u64; 1024] = [0; 1024];
-static mut CTX: u64 = 0;
-static mut THR: u64 = 0;
-
-fn jumpback() {
-    println!("in a thread");
-    unsafe {
-        let thr = &mut *(THR as *mut Label);
-        let ctx = &mut *(CTX as *mut Label);
-        swtch(thr, ctx);
-    }
-}
+/// The page allocator's limit.  RAM above it is ignored.
+const MAXMEM: PhysAddr = PhysAddr::new(4 << 30);
 
 #[cfg_attr(not(test), unsafe(no_mangle))]
-pub extern "C" fn main9(mach: &mut dat::Mach, _mbdata: u64) {
+pub extern "C" fn main9(mach: &mut dat::Mach, mbinfo: u64) -> ! {
     unsafe {
         vsvm::init(mach);
     }
     syscall::init();
-    let x = trap::splhi();
+    trap::init();
     console::init();
     println!();
     println!("r9 from the Internet");
-    println!("looping now");
-    let mut ctx = Label::new();
-    let mut thr = Label::new();
-    thr.pc = jumpback as *const () as usize as u64;
-    unsafe {
-        thr.sp = &mut THRSTACK[1023] as *mut _ as u64;
-        CTX = &mut ctx as *mut _ as u64;
-        THR = &mut thr as *mut _ as u64;
-        swtch(&mut ctx, &mut thr);
-    }
-    println!("came out the other side of a context switch");
-    trap::splx(x);
-    unsafe { core::arch::asm!("int3") };
+
+    init_memory(&multiboot::Info::new(mbinfo));
+
+    // Unlike the Mach's stack, a kernel stack has a guard.
+    on_kernel_stack(main9_rest);
+}
+
+extern "C" fn main9_rest() -> ! {
     loop {
-        trap::spllo();
+        idle();
     }
+}
+
+/// Free the available RAM below MAXMEM, except LOWMEM, the kernel, and the
+/// multiboot data.
+fn init_memory(info: &multiboot::Info) {
+    let regions: Vec<multiboot::Region> =
+        info.memory_map().expect("no multiboot memory map").collect();
+    println!("Memory map:");
+    for r in &regions {
+        let what = if r.available() { "available" } else { "reserved" };
+        println!("  {} {what} ({})", r.range, r.kind);
+    }
+
+    // Needn't be page aligned: only whole free pages are freed.
+    let mut used = info.used();
+    used.extend([LOWMEM, vm::total_kernel_physrange()]);
+    used.sort_by_key(|r| r.start);
+
+    let free = regions
+        .iter()
+        .filter(|r| r.available() && r.range.start < MAXMEM)
+        .map(|r| PhysRange::new(r.range.start, r.range.end.min(MAXMEM)))
+        .flat_map(|r| port::pagealloc::without(r, used.iter().copied()));
+    if let Err(err) = port::pagealloc::init_page_allocator_ranges(free) {
+        panic!("couldn't free the available memory: {err:?}");
+    }
+    let (used, total) = port::pagealloc::usage_bytes();
+    println!("Memory: {} MiB free of {} MiB", (total - used) >> 20, total >> 20);
+}
+
+/// Wait for an interrupt.  STI's one-instruction delay means none can slip
+/// in before HLT.
+fn idle() {
+    // SAFETY: interrupts are masked again before returning.
+    unsafe { core::arch::asm!("sti; hlt; cli", options(nostack)) };
+}
+
+/// Run `f` on a new kernel stack, for good.
+fn on_kernel_stack(f: extern "C" fn() -> !) -> ! {
+    static BOOT: SyncUnsafeCell<Label> = SyncUnsafeCell::new(Label::new());
+    static NEXT: SyncUnsafeCell<Label> = SyncUnsafeCell::new(Label::new());
+    let stack = kstack::alloc().expect("couldn't allocate main9's kernel stack");
+    // swtch's RET pops pc, leaving %rsp 8 below 16-byte aligned, as a call.
+    // SAFETY: NEXT runs on an unused stack, and BOOT is only written.
+    unsafe {
+        let next = &mut *NEXT.get();
+        next.pc = f as usize as u64;
+        next.sp = (stack.top() - 16) as u64;
+        swtch(&mut *BOOT.get(), next);
+    }
+    unreachable!("the boot context was resumed")
 }
 
 mod runtime;

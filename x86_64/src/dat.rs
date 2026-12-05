@@ -9,6 +9,9 @@ pub const KMACHTSS: usize = KMACH + core::mem::offset_of!(Mach, tss);
 /// GSBASE in the kernel: Mach::me's address.
 pub const KMACHGS: usize = KMACH + core::mem::offset_of!(Mach, me);
 
+/// The most CPUs supported.  Only CPU 0 runs.
+pub const MAXMACH: usize = 8;
+
 pub const TRAPFRAME_TRAPNO_OFFSET: usize = 19 * core::mem::size_of::<u64>();
 pub const TRAPFRAME_CS_OFFSET: usize = 22 * core::mem::size_of::<u64>();
 
@@ -241,6 +244,13 @@ pub struct Mach {
 }
 static_assertions::const_assert_eq!(core::mem::offset_of!(Mach, pml4), 65536 * 2 + 4096);
 static_assertions::const_assert_eq!(core::mem::offset_of!(Mach, stack), 65536);
+
+/// This CPU's number.
+pub fn machno() -> usize {
+    let mach = KMACH as *const Mach;
+    // SAFETY: each CPU's Mach is at KMACH, and machno doesn't change.
+    unsafe { (&raw const (*mach).machno).read() as usize }
+}
 
 impl Mach {
     pub unsafe fn init(&mut self) {

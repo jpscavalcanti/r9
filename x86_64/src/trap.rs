@@ -1,8 +1,9 @@
 use crate::cpu;
 use crate::dat;
-use crate::dat::{TRAPFRAME_CS_OFFSET, TRAPFRAME_TRAPNO_OFFSET, TrapFrame};
+use crate::dat::{MAXMACH, TRAPFRAME_CS_OFFSET, TRAPFRAME_TRAPNO_OFFSET, TrapFrame, machno};
 
 use core::arch::naked_asm;
+use core::sync::atomic::AtomicUsize;
 
 pub const DEBUG_TRAPNO: u8 = 1;
 pub const NMI_TRAPNO: u8 = 2;
@@ -414,6 +415,27 @@ pub fn splx(x: IntrStatus) -> IntrStatus {
         IntrStatus::Enabled => spllo(),
     }
 }
+
+/// Register port::irq's functions.
+pub fn init() {
+    port::irq::init(&IRQ);
+}
+
+/// splhi and splx are asm! without nomem, so they're compiler barriers too.
+static IRQ: port::irq::Ops = port::irq::Ops {
+    mask: || port::irq::Saved(splhi() as u64),
+    restore: |saved| {
+        splx(if saved.0 == IntrStatus::Enabled as u64 {
+            IntrStatus::Enabled
+        } else {
+            IntrStatus::Disabled
+        });
+    },
+    depth: || &IRQDEPTH[machno()],
+};
+
+/// Each CPU's interrupt nesting depth.
+static IRQDEPTH: [AtomicUsize; MAXMACH] = [const { AtomicUsize::new(0) }; MAXMACH];
 
 extern "C" fn trap(vector: u8, trap_frame: &mut TrapFrame) -> u32 {
     crate::println!("trap {vector:?}", vector = crate::dat::Trap::from(vector));

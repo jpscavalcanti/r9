@@ -39,13 +39,14 @@
 use crate::dat::KMACHTSS;
 use crate::dat::{Gdt, HPA, Idt, PTable, Page, Tss};
 use crate::trap;
+use crate::vm::pte::{NX, P, PS, RW};
+use crate::vm::{CPU_PML4E, KERNEL_PML4E, MAPPING_PML4E, RECURSIVE_PML4E};
+use crate::vm::{DEVICE_PDE, KSTACK_PDE, total_kernel_physrange};
+use port::mem::PAGE_SIZE_2M;
 
-const X: u64 = 0 << 63;
-const NX: u64 = 1 << 63;
-const L: u64 = 1 << 7;
-const RO: u64 = 0 << 1;
-const RW: u64 = 1 << 1;
-const P: u64 = 1 << 0;
+// No NX, no RW: spelled out for clarity.
+const X: u64 = 0;
+const RO: u64 = 0;
 
 fn map_mach(pml1: &mut PTable, zp: HPA, idt: HPA, gdt: HPA, phys: [HPA; 29]) {
     const START: usize = 256;
@@ -148,18 +149,22 @@ pub unsafe extern "C" fn init0(lomem: *mut Page) -> HPA {
 
     // These assignments set up the recursive mapping region so
     // that the PML4 is itself mapped.
-    pml4.array_mut()[508] = NX | ptr2hpa(pml3).0 | RW | P;
-    pml3.array_mut()[508] = NX | ptr2hpa(pml2).0 | RW | P;
-    pml2.array_mut()[508] = NX | ptr2hpa(pml1).0 | RW | P;
-    pml1.array_mut()[508] = NX | ptr2hpa(pml4).0 | RW | P;
+    pml4.array_mut()[RECURSIVE_PML4E] = NX | ptr2hpa(pml3).0 | RW | P;
+    pml3.array_mut()[RECURSIVE_PML4E] = NX | ptr2hpa(pml2).0 | RW | P;
+    pml2.array_mut()[RECURSIVE_PML4E] = NX | ptr2hpa(pml1).0 | RW | P;
+    pml1.array_mut()[RECURSIVE_PML4E] = NX | ptr2hpa(pml4).0 | RW | P;
 
     // Map the kernel.
-    pml4.array_mut()[511] = X | ptr2hpa(kpml3).0 | RW | P;
+    pml4.array_mut()[KERNEL_PML4E] = X | ptr2hpa(kpml3).0 | RW | P;
     kpml3.array_mut()[510] = X | ptr2hpa(kpml2).0 | RW | P;
     kpml2.array_mut()[0] = NX | ptr2hpa(kpml1).0 | RW | P;
-    kpml2.array_mut()[1] = X | 0x0020_0000 | L | RO | P;
-    kpml2.array_mut()[2] = NX | 0x0040_0000 | L | RO | P;
-    kpml2.array_mut()[3] = NX | 0x0060_0000 | L | RW | P;
+    kpml2.array_mut()[1] = X | 0x0020_0000 | PS | RO | P;
+    kpml2.array_mut()[2] = NX | 0x0040_0000 | PS | RO | P;
+    // Data and BSS, to the image's end (2MiB aligned by kernel.ld).
+    let end_pde = total_kernel_physrange().end.addr().div_ceil(PAGE_SIZE_2M as u64) as usize;
+    for k in 3..end_pde {
+        kpml2.array_mut()[k] = NX | (k * PAGE_SIZE_2M) as u64 | PS | RW | P;
+    }
     kpml1.array_mut()[0] = NX /*| 0x0000_0000*/ | RW | P;
     kpml1.array_mut()[7] = NX | 0x0007_0000 | RW | P;
     for k in 32..64 {
@@ -167,7 +172,7 @@ pub unsafe extern "C" fn init0(lomem: *mut Page) -> HPA {
     }
 
     // Map the CPU/node area
-    pml4.array_mut()[510] = NX | ptr2hpa(ncpml3).0 | RW | P;
+    pml4.array_mut()[CPU_PML4E] = NX | ptr2hpa(ncpml3).0 | RW | P;
     ncpml3.array_mut()[0] = NX | ptr2hpa(cpml2).0 | RW | P;
     cpml2.array_mut()[0] = NX | ptr2hpa(cpml1).0 | RW | P;
     ncpml3.array_mut()[256] = NX | ptr2hpa(npml2).0 | RW | P;
@@ -176,7 +181,7 @@ pub unsafe extern "C" fn init0(lomem: *mut Page) -> HPA {
     // These assignments set up the empty page tables that
     // cover the "Mapping Region", which is what Hypatia calls
     // the "Linkage Segment".
-    pml4.array_mut()[509] = NX | ptr2hpa(mpml3).0 | RW | P;
+    pml4.array_mut()[MAPPING_PML4E] = NX | ptr2hpa(mpml3).0 | RW | P;
     mpml3.array_mut()[511] = NX | ptr2hpa(mpml2).0 | RW | P;
     mpml2.array_mut()[511] = NX | ptr2hpa(mpml1).0 | RW | P;
 
@@ -189,19 +194,19 @@ pub unsafe extern "C" fn init0(lomem: *mut Page) -> HPA {
     // At each level, the index for each sub-tree is the PML3
     // index.  Within those sublevels, indices are for the next
     // higher actual map address.
-    pml1.array_mut()[511] = NX | ptr2hpa(kpml3).0 | RW | P;
-    pml1.array_mut()[510] = NX | ptr2hpa(ncpml3).0 | RW | P;
-    pml1.array_mut()[509] = NX | ptr2hpa(mpml3).0 | RW | P;
+    pml1.array_mut()[KERNEL_PML4E] = NX | ptr2hpa(kpml3).0 | RW | P;
+    pml1.array_mut()[CPU_PML4E] = NX | ptr2hpa(ncpml3).0 | RW | P;
+    pml1.array_mut()[MAPPING_PML4E] = NX | ptr2hpa(mpml3).0 | RW | P;
 
     // Map the mapping region tables into the recursive region.
     let mpml1_rpml2 = unsafe { &mut *lomem.add(40).cast::<PTable>() };
     let mpml1_rpml1 = unsafe { &mut *lomem.add(41).cast::<PTable>() };
     let mpml2_rpml1 = unsafe { &mut *lomem.add(42).cast::<PTable>() };
 
-    pml3.array_mut()[509] = NX | ptr2hpa(mpml1_rpml2).0 | RW | P;
+    pml3.array_mut()[MAPPING_PML4E] = NX | ptr2hpa(mpml1_rpml2).0 | RW | P;
     mpml1_rpml2.array_mut()[511] = NX | ptr2hpa(mpml1_rpml1).0 | RW | P;
     mpml1_rpml1.array_mut()[511] = NX | ptr2hpa(mpml1).0 | RW | P;
-    pml2.array_mut()[509] = NX | ptr2hpa(mpml2_rpml1).0 | RW | P;
+    pml2.array_mut()[MAPPING_PML4E] = NX | ptr2hpa(mpml2_rpml1).0 | RW | P;
     mpml2_rpml1.array_mut()[511] = NX | ptr2hpa(mpml2).0 | RW | P;
 
     // Map the for CPU/node region tables.
@@ -210,13 +215,13 @@ pub unsafe extern "C" fn init0(lomem: *mut Page) -> HPA {
     let cpml1_rpml1 = unsafe { &mut *lomem.add(45).cast::<PTable>() };
     let npml1_rpml1 = unsafe { &mut *lomem.add(46).cast::<PTable>() };
 
-    pml3.array_mut()[510] = NX | ptr2hpa(ncpml1_rpml2).0 | RW | P;
+    pml3.array_mut()[CPU_PML4E] = NX | ptr2hpa(ncpml1_rpml2).0 | RW | P;
     ncpml1_rpml2.array_mut()[0] = NX | ptr2hpa(cpml1_rpml1).0 | RW | P;
     cpml1_rpml1.array_mut()[0] = NX | ptr2hpa(cpml1).0 | RW | P;
     ncpml1_rpml2.array_mut()[256] = NX | ptr2hpa(npml1_rpml1).0 | RW | P;
     npml1_rpml1.array_mut()[0] = NX | ptr2hpa(npml1).0 | RW | P;
 
-    pml2.array_mut()[510] = NX | ptr2hpa(ncpml2_rpml1).0 | RW | P;
+    pml2.array_mut()[CPU_PML4E] = NX | ptr2hpa(ncpml2_rpml1).0 | RW | P;
     ncpml2_rpml1.array_mut()[0] = NX | ptr2hpa(cpml2).0 | RW | P;
     ncpml2_rpml1.array_mut()[256] = NX | ptr2hpa(npml2).0 | RW | P;
 
@@ -225,11 +230,20 @@ pub unsafe extern "C" fn init0(lomem: *mut Page) -> HPA {
     let kpml1_rpml2 = unsafe { &mut *lomem.add(48).cast::<PTable>() };
     let kpml1_rpml1 = unsafe { &mut *lomem.add(49).cast::<PTable>() };
 
-    pml3.array_mut()[511] = NX | ptr2hpa(kpml1_rpml2).0 | RW | P;
+    pml3.array_mut()[KERNEL_PML4E] = NX | ptr2hpa(kpml1_rpml2).0 | RW | P;
     kpml1_rpml2.array_mut()[510] = NX | ptr2hpa(kpml1_rpml1).0 | RW | P;
     kpml1_rpml1.array_mut()[0] = NX | ptr2hpa(kpml1).0 | RW | P;
-    pml2.array_mut()[511] = NX | ptr2hpa(kpml2_rpml1).0 | RW | P;
-    kpml2_rpml1.array_mut()[0] = NX | ptr2hpa(kpml2).0 | RW | P;
+    pml2.array_mut()[KERNEL_PML4E] = NX | ptr2hpa(kpml2_rpml1).0 | RW | P;
+    kpml2_rpml1.array_mut()[510] = NX | ptr2hpa(kpml2).0 | RW | P;
+
+    // The kernel stack and device page tables (see vm.rs), in KZERO's page
+    // directory and the window.  The kernel half's last page tables.
+    let kstackpt = unsafe { &mut *lomem.add(50).cast::<PTable>() };
+    let devpt = unsafe { &mut *lomem.add(51).cast::<PTable>() };
+    for (pde, pt) in [(KSTACK_PDE, kstackpt), (DEVICE_PDE, devpt)] {
+        kpml2.array_mut()[pde] = NX | ptr2hpa(pt).0 | RW | P;
+        kpml1_rpml1.array_mut()[pde] = NX | ptr2hpa(pt).0 | RW | P;
+    }
 
     ptr2hpa(pml4)
 }
