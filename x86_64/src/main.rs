@@ -1,4 +1,4 @@
-#![feature(alloc_error_handler)]
+#![cfg_attr(not(test), feature(alloc_error_handler))]
 #![feature(fn_align)]
 #![feature(sync_unsafe_cell)]
 #![cfg_attr(not(any(test)), no_std)]
@@ -8,6 +8,7 @@
 
 mod allocator;
 mod apic;
+mod clock;
 mod console;
 mod cpu;
 mod dat;
@@ -54,13 +55,16 @@ pub extern "C" fn main9(mach: &mut dat::Mach, mbinfo: u64) -> ! {
 
     init_memory(&multiboot::Info::new(mbinfo));
     apic::init();
+    clock::init();
 
     // Unlike the Mach's stack, a kernel stack has a guard.
     on_kernel_stack(main9_rest);
 }
 
 extern "C" fn main9_rest() -> ! {
+    clock::start();
     console::start();
+    test_ticks();
     println!("Type at the serial console: it's echoed.");
     loop {
         idle();
@@ -93,6 +97,21 @@ fn init_memory(info: &multiboot::Info) {
     }
     let (used, total) = port::pagealloc::usage_bytes();
     println!("Memory: {} MiB free of {} MiB", (total - used) >> 20, total >> 20);
+}
+
+/// Time 100 HZ ticks against the TSC.  Takes a second.
+fn test_ticks() {
+    let hz = port::clock::frequency().expect("no clock");
+    let start = port::timer::ticks();
+    while port::timer::ticks() == start {
+        idle();
+    }
+    let (t0, first) = (cpu::rdtsc(), port::timer::ticks());
+    while port::timer::ticks() < first + port::timer::HZ {
+        idle();
+    }
+    let ms = (cpu::rdtsc() - t0) * 1000 / hz;
+    println!("clock: {} ticks in {ms} ms", port::timer::HZ);
 }
 
 /// Wait for an interrupt.  STI's one-instruction delay means none can slip

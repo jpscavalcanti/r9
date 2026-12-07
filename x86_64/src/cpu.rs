@@ -149,6 +149,21 @@ pub(crate) unsafe fn wrgsbase(value: u64) {
     }
 }
 
+/// Reads the TSC.  LFENCE keeps it after earlier instructions, as Linux's
+/// rdtsc_ordered.
+pub(crate) fn rdtsc() -> u64 {
+    let lo: u32;
+    let hi: u32;
+    // SAFETY: CR4.TSD is clear.
+    unsafe {
+        asm!("lfence; rdtsc",
+            out("eax") lo,
+            out("edx") hi,
+            options(att_syntax, nostack, preserves_flags));
+    }
+    u64::from(hi) << 32 | u64::from(lo)
+}
+
 /// Reads CR2: the last page fault's address.
 pub(crate) fn cr2() -> u64 {
     let cr2: u64;
