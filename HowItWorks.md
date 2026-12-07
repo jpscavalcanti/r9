@@ -182,6 +182,60 @@ Future Improvements:
 
 ## x86_64
 
+x86-64 runs under QEMU with KVM (`cargo xtask qemu --arch x86-64 --kvm`), on one CPU. It needs x2APIC and a TSC-deadline timer, which `-cpu host` has and TCG lacks. There are no processes yet: boot ends idling, echoing serial input.
+
+### Early initialisation
+
+QEMU loads `r9.elf32` as a Multiboot 1 kernel, and enters `start` (`l.S`) in 32-bit mode with the multiboot info's address in `%ebx`. `l.S` masks the 8259s, zeroes the second MiB (CPU 0's `Mach`), enters long mode on a boot page table, and calls `init0` (`node0.rs`). `init0` builds every kernel-half page table there will be: the kernel's, in 2MiB pages, the `Mach`'s, and the recursive window. `warp64` loads them and calls `main9`.
+
+### Boot (Rust)
+
+`main9`:
+
+1. Loads the GDT, IDT and TSS, sets up `SYSCALL`, and registers `port::irq`'s functions.
+2. Sets up COM1: 115200 8N1.
+3. Frees the RAM the multiboot memory map lists below 4GiB, the allocator's limit, except the first 2MiB, the kernel and the multiboot data.
+4. Sets up the APICs and the clock.
+5. Switches to a guarded kernel stack, starts the clock and serial input, checks the HZ clock against the TSC, and idles.
+
+### Interrupts and exceptions
+
+The local APIC is in x2APIC mode (`apic.rs`), so it's all MSRs. Its timer is in TSC-deadline mode, on vector `0xf0`. The IOAPIC routes pin n to vector 32 + n. QEMU wires ISA IRQ n to pin n, except IRQ 0 (pin 2), so ACPI isn't read yet.
+
+Every vector enters through a stub in `trap.rs`. `intrregular`, or `intrspecial` for NMIs, debug, breakpoints and double faults, which may arrive with GSBASE wrong, runs `SWAPGS` if needed, and records it in bit 63 of the saved CS so the return swaps back only if the entry did. Those four have IST stacks, so a kernel stack overflow ends in a reported double fault. `intrcommon` saves a `TrapFrame` and calls `trap`:
+
+- An exception (0-31): an NMI is reported. A machine check, or any exception in the kernel, panics. From user mode, it will end the process with `sys: trap: …`; for now it panics.
+- The spurious vector, `0xff`, is ignored.
+- Anything else runs its handler from `trap::attach`, then the EOI. A vector without one is masked and reported.
+
+### TSC clock
+
+`clock.rs` registers the TSC, read after an `LFENCE`. Its frequency comes from CPUID leaf 0x15, or else, as usual under KVM, from a 50 ms PIT countdown, as Linux's `pit_calibrate_tsc`. Writing `IA32_TSC_DEADLINE` arms the timer.
+
+### Console input
+
+COM1's IRQ 4 handler drains its FIFO into `port::console::put_input`. On a PC, the IRQ only reaches the IOAPIC with `OUT2` set in the modem control register.
+
+### x86-64 virtual memory
+
+```
+0xffff_fe00_0000_0000  PML4 entry 508: the recursive window
+0xffff_fe80_0000_0000  PML4 entry 509: the per-CPU mapping region
+0xffff_feff_ffe0_0000    kmap: KMAPSLOTS 4KiB slots (Mach::mpml1)        RW
+0xffff_ff00_0000_0000  PML4 entry 510: KCPUZERO, the per-CPU and per-node region
+0xffff_ff00_0010_0000    KMACH: this CPU's Mach
+0xffff_ff80_0000_0000  PML4 entry 511
+0xffff_ffff_8000_0000    KZERO: the first 2MiB, sparsely                RW
+0xffff_ffff_8020_0000    kernel text, rodata, then data and BSS, in 2MiB pages
+0xffff_ffff_bfc0_0000    kernel stacks: 32 slots, each a 32KiB guard
+                         below a 32KiB stack                            RW
+0xffff_ffff_bfe0_0000    devices, uncached (PCD|PWT), allocated upwards  RW
+```
+
+- There's no direct map of RAM: other pages are reached through `kmap` (`kmap.rs`), whose slots are per-CPU.
+- The kernel's page tables are edited through the recursive window (`vm.rs`): the leaf entry for indices (a, b, c, d) is entry d of the page at (508, a, b, c). The window has its own tables, so user page tables don't affect it, and it reaches only the kmap, kernel stack and device page tables.
+- This assumes one CPU: PML4 entries 509 and 510 are per-CPU, so a user page table copying entries 256-511 suits only one CPU, and `invalidate_va` only flushes the local TLB.
+
 ## riscv64
 
 ## userspace
@@ -212,7 +266,7 @@ With `--semihosting`, which CI uses, the kernel is built with the `semihosting` 
 `port` is where all the shared subsytems are defined.
 
 ### clock
-The monotonic clock, after Plan 9's `fastticks`: a counter that counts up at a fixed frequency. Code in `port` isn't generic over the architecture, so the architecture registers its functions with `port::clock::init`, as it does for `port::irq`, and until it does there's no clock. aarch64 registers the generic timer's virtual counter (`CNTVCT_EL0`), read after an `isb`, so it isn't read ahead of earlier instructions, and its frequency (`CNTFRQ_EL0`, 62.5 MHz on QEMU's raspi4b). `to_counts` converts a `Duration` to a count, rounding up so a deadline is never early, and `to_duration` converts back, rounding down. Both are exact, through `u128`.
+The monotonic clock, after Plan 9's `fastticks`: a counter that counts up at a fixed frequency. Code in `port` isn't generic over the architecture, so the architecture registers its functions with `port::clock::init`, as it does for `port::irq`, and until it does there's no clock. aarch64 registers the generic timer's virtual counter (`CNTVCT_EL0`), read after an `isb`, so it isn't read ahead of earlier instructions, and its frequency (`CNTFRQ_EL0`, 62.5 MHz on QEMU's raspi4b). x86-64 registers the TSC (see [TSC clock](#tsc-clock)). `to_counts` converts a `Duration` to a count, rounding up so a deadline is never early, and `to_duration` converts back, rounding down. Both are exact, through `u128`.
 
 ### timer
 Timers, as Plan 9's `portclock.c`: one queue, sorted by deadline, with the clock's timer armed for the earliest (`port::clock`'s `set_timer`, which aarch64 implements with the virtual timer's `CNTV_CVAL_EL0` and `CNTV_CTL_EL0`). A `Timer` is `Relative` (fire once) or `Periodic`, with a callback `fn(*mut ())` that runs in interrupt context, its argument set by the timer's owner, as Plan 9's `ta`. `timer::add` queues one, moving it if it's already queued, and `timer::remove` unqueues it. `timer::add_unowned` queues one its caller doesn't own for the program's life, like a process's, and the caller must remove it before it's freed, as Plan 9's `tsleep` does with the process's own timer. `timer::interrupt`, called from the clock's interrupt, fires each timer that's due with the queue's lock dropped around its callback, and re-queues a periodic one at its last deadline plus its period, so it doesn't drift. `timer::start` starts the HZ clock, a 100 Hz periodic timer whose callback advances `ticks`. There's one queue, for the one CPU; its timers are mostly statics, and a process's `tsleep` adds its own.
@@ -220,7 +274,7 @@ Timers, as Plan 9's `portclock.c`: one queue, sorted by deadline, with the clock
 ### console
 `port::console` is the console: the UART the architecture registers with `console::set_uart`, and the ways to write to it. Each architecture's `console.rs` finds and sets up its UART without `unsafe`: x86-64's is a plain `static`, and aarch64 and riscv64 leak a `Box` of theirs. Without a UART, an architecture carries on without a console. The console device, `#c`, is `port::devcons`, which writes `cons` through `putstrn`, and reads it through `console::read`.
 
-The console's input is Plan 9's, in two halves. The UART's receive interrupt calls `put_input` with what it received: each byte goes into a 1024-byte ring, a return as a newline, as terminals send it, and anything else as it is, a delete included, as Plan 9's `kbdcr2nl` keeps it, and is echoed straight to the UART, and the reader is woken when a line ends or the ring fills. When the ring is full, a byte is dropped, without a report, as Plan 9's `kbdcr2nl` drops it, rather than the interrupt waiting; so is what the UART lost while its FIFO was full. The reader edits the line, as Plan 9's cooked `consread` does, in process context: a backspace erases a byte, ^U the line, and a newline, which the line keeps, or ^D, which it doesn't, sends it. A read returns at most one line, and ^D at the start of a line reads as the end of the file. One process reads at a time, holding a `QLock`, as Plan 9's reader holds `kbd`'s; another waits its turn. On aarch64, the mini UART's interrupt is the `brcm,bcm2835-aux-uart` node's SPI, shared with the auxiliary SPIs, so the handler checks `AUX_IRQ`, then drains the receive FIFO, at most its 8 bytes. Its receive interrupt enable is bit 0 of `AUX_MU_IER_REG`, as QEMU and Linux have it, not bit 1, as the BCM2711 manual says. Other architectures have no console input yet.
+The console's input is Plan 9's, in two halves. The UART's receive interrupt calls `put_input` with what it received: each byte goes into a 1024-byte ring, a return as a newline, as terminals send it, and anything else as it is, a delete included, as Plan 9's `kbdcr2nl` keeps it, and is echoed straight to the UART, and the reader is woken when a line ends or the ring fills. When the ring is full, a byte is dropped, without a report, as Plan 9's `kbdcr2nl` drops it, rather than the interrupt waiting; so is what the UART lost while its FIFO was full. The reader edits the line, as Plan 9's cooked `consread` does, in process context: a backspace erases a byte, ^U the line, and a newline, which the line keeps, or ^D, which it doesn't, sends it. A read returns at most one line, and ^D at the start of a line reads as the end of the file. One process reads at a time, holding a `QLock`, as Plan 9's reader holds `kbd`'s; another waits its turn. On aarch64, the mini UART's interrupt is the `brcm,bcm2835-aux-uart` node's SPI, shared with the auxiliary SPIs, so the handler checks `AUX_IRQ`, then drains the receive FIFO, at most its 8 bytes. Its receive interrupt enable is bit 0 of `AUX_MU_IER_REG`, as QEMU and Linux have it, not bit 1, as the BCM2711 manual says. On x86-64, COM1's IRQ 4 handler drains its receive FIFO. riscv64 has no console input yet.
 
 The console has two ways to print, as Plan 9's does. `print` and `println` hold `PRINTLOCK` for their whole output, formatting straight to the UART, so two prints don't interleave and a long one isn't cut short; a `Display` that printed would deadlock. It's taken with IRQs unmasked, so they're for thread context only, and panic in an interrupt handler. `iprint` and `iprintln` are for interrupt handlers, panics and exceptions: they mask IRQs, skip `PRINTLOCK`, and wait about 100 ms for `IPRINTLOCK`, as Plan 9's `iprintcanlock` does, before printing anyway (without a [clock](#clock), they try once), so a CPU that stopped part way through printing can't stop another reporting. They mask IRQs for their whole output, about 87 µs a character at 115200 baud, so a handler should print at most a line. Both reach the UART through its own lock, taken with IRQs masked, held only to copy the reference, and always taken last.
 
